@@ -1,6 +1,23 @@
 #!/usr/bin/env python3
 """plan-decisions <plan.md> [--ledger PATH] — pull the decisions out of a plan and
-append them to the project's decision-ledger.md. A decision that reverses an
+append them to the project's decision-ledger.md.
+
+  plan-decisions add --project P --decision TEXT --why TEXT [--rejected TEXT]
+                     [--domain D] [--entity E] [--reverses D-NNNN]
+      record a decision made in chat (no plan file). Source = "chat".
+  plan-decisions outcome D-NNNN --project P [--verdict good|bad|mixed] "TEXT"
+      attach the measured outcome to an entry; sets Outcome-date to today.
+  plan-decisions session <transcript.jsonl> [--ledger PATH]
+      pull decisions the user made and assumptions Claude made on its own out of a
+      finished session, each with the risk it accepts and the signal that shows
+      it broke. Run by hooks/ledger-capture.sh on SessionEnd.
+
+Decisions and assumptions carry Kind, Accepts (the product risk taken on: value,
+usability, viability or feasibility), Signal
+and Door when the extractor gives them.
+
+Every entry carries Entity, Outcome (pending until measured) and Outcome-date. Older entries without these
+fields still parse. A decision that reverses an
 active one marks the old entry superseded and lands under "Unread reversals"
 until you delete that line.
 
@@ -11,6 +28,7 @@ Extraction is a model estimate; IDs, status flips, and file writes are code.
 Why: a decision reversed months later should show both sides (2026-10-04).
 """
 import argparse, fcntl, json, os, re, subprocess, sys
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -18,8 +36,9 @@ PROJECTS = Path(os.environ.get("PLAN_NOTES_PROJECTS", Path.home() / "Projects"))
 HEAD = re.compile(r"^### (D-\d{4}) · (.+?) · (\d{4}-\d{2}-\d{2}) · (.+)$", re.M)
 SKELETON = """# Decision ledger — {name}
 
-Append-only. `plan-decisions` writes it from saved plans. Delete a line
-under Unread reversals once you have read both decisions.
+Append-only. `plan-decisions` writes it from saved plans; `plan-decisions add`
+records a chat decision; `plan-decisions outcome` attaches the measured result.
+Delete a line under Unread reversals once you have read both decisions.
 
 ## Unread reversals
 
@@ -32,13 +51,58 @@ records with the same meaning from this same plan file. For each new decision, s
 "reverses" to the ID of an ACTIVE ledger entry it contradicts, or null. Reuse an existing domain name when one fits; otherwise
 name a short lowercase domain (e.g. auth, data-model, pricing).
 
+Set "entity" to the customer, person, or system the decision is about, or "none".
+
+{risk_rules}
+
 Reply with JSON only, no prose:
-{{"decisions": [{{"domain": "", "decision": "", "why": "", "rejected": "", "reverses": null}}]}}
+{{"decisions": [{{"kind": "decision", "domain": "", "decision": "", "why": "", "rejected": "", "accepts": "", "signal": "", "door": "two-way", "entity": "none", "reverses": null}}]}}
 
 --- LEDGER ---
 {ledger}
 --- PLAN ({source}) ---
 {plan}"""
+
+RISK_RULES = """For each entry also write:
+- "accepts": the risk we take on by choosing this, starting with one of value (people
+  won't want it), usability (they can't use it), viability (it hurts the business) or
+  feasibility (it can't be built or run), then who notices and what they see. Example:
+  "feasibility: if the CRM stops filling the owner field, the sales dashboard shows zero
+  meetings and nobody is alerted."
+- "signal": the observable thing that shows the risk landed or the assumption broke,
+  and where to look; "none" when nobody could see it.
+- "door": "one-way" when undoing it is costly (data, money, a customer, a published
+  thing), else "two-way"."""
+
+SESSION_PROMPT = """Below is a Claude Code session between a person (USER) and Claude (CLAUDE).
+Record what a later session must not lose:
+- kind "decision": a choice between real options that the user made or approved, with the reason.
+- kind "assumption": something Claude took as true, or chose on its own without the user
+  confirming, that the delivered work depends on (e.g. "assumed the owner field is kept
+  current", "used Sonnet for extraction without asking").
+Skip steps, tasks, facts that were verified in the session, and choices that cost under
+an hour to undo and affect nothing beyond this session. Skip anything the ledger below
+already records with the same meaning. Go through the session from start to end and list
+every entry that qualifies before you judge any as too small; then drop only those under
+the skip rule. Reply with an empty list only when the session made no choice at all.
+
+Set "reverses" to the ID of an ACTIVE ledger entry an entry contradicts, or null. Reuse an
+existing domain name when one fits; otherwise name a short lowercase domain. Set "entity"
+to the customer, person or system it is about, or "none".
+Write "decision" as the choice itself in one sentence, "why" as the reason given (for an
+assumption: why Claude did not ask), "rejected" as the options not taken, or "".
+
+{risk_rules}
+
+First write the line CANDIDATES: and under it one line per choice made anywhere in the
+session (who made it, what was chosen), even small ones. Then write the line JSON: and
+under it the JSON for the candidates that pass the skip rule, with no braces before it:
+{{"decisions": [{{"kind": "assumption", "domain": "", "decision": "", "why": "", "rejected": "", "accepts": "", "signal": "", "door": "two-way", "entity": "none", "reverses": null}}]}}
+
+--- LEDGER ---
+{ledger}
+--- SESSION ({source}) ---
+{session}"""
 
 
 def ledger_path(plan: Path) -> Path:
@@ -61,7 +125,194 @@ def entries(text: str) -> list[str]:
     return out
 
 
+
+
+def render(did: str, d: dict, today: str, source: str) -> str:
+    risk = "".join(f"**{label}:** {d[key]}\n"
+                   for key, label in (("kind", "Kind"), ("accepts", "Accepts"),
+                                      ("signal", "Signal"), ("door", "Door"))
+                   if d.get(key))
+    return (f"\n### {did} · {d.get('domain') or 'general'} · {today} · active\n"
+            f"**Decision:** {d['decision']}\n**Why:** {d['why']}\n"
+            f"**Rejected:** {d.get('rejected') or '—'}\n{risk}"
+            f"**Entity:** {d.get('entity') or 'none'}\n"
+            f"**Source:** {source}\n**Outcome:** pending\n**Outcome-date:** \n")
+
+
+def append(text: str, found: list, source: str) -> str:
+    ids = [int(i[2:]) for i in re.findall(r"^### (D-\d{4})", text, re.M)]
+    nxt = max(ids, default=0) + 1
+    today = date.today().isoformat()
+    known = {m.group(1) for m in HEAD.finditer(text) if m.group(4) == "active"}
+    for d in found:
+        did = f"D-{nxt:04d}"
+        nxt += 1
+        text += render(did, d, today, source)
+        old = d.get("reverses")
+        if old in known:
+            text = re.sub(rf"^(### {old} · .+ · )active$",
+                          rf"\g<1>superseded by {did}", text, flags=re.M)
+            text = text.replace("## Unread reversals\n",
+                                f"## Unread reversals\n- {did} reverses {old} ({today}, {source})\n", 1)
+            print(f"REVERSAL: {did} reverses {old}: {d['decision']}")
+        print(f"{did} [{d.get('domain') or 'general'}] {d['decision']}")
+    return text
+
+
+def project_ledger(name: str) -> Path:
+    if os.environ.get("PLAN_NOTES_LEDGER"):
+        return Path(os.environ["PLAN_NOTES_LEDGER"]).expanduser()
+    return PROJECTS / name / "decision-ledger.md"
+
+
+def locked_edit(ledger: Path, fn) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.touch()
+    with open(ledger, "r+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        text = fh.read() or SKELETON.format(name=ledger.parent.name)
+        text = fn(text)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(text)
+
+
+def cmd_add(argv: list) -> None:
+    ap = argparse.ArgumentParser(prog="plan-decisions add")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--decision", required=True)
+    ap.add_argument("--why", required=True)
+    ap.add_argument("--rejected", default="")
+    ap.add_argument("--domain", default="general")
+    ap.add_argument("--entity", default="none")
+    ap.add_argument("--reverses")
+    ap.add_argument("--kind", choices=["decision", "assumption"], default="decision")
+    ap.add_argument("--accepts", default="")
+    ap.add_argument("--signal", default="")
+    ap.add_argument("--door", choices=["one-way", "two-way"])
+    ap.add_argument("--ledger", type=Path)
+    a = ap.parse_args(argv)
+    ledger = a.ledger or project_ledger(a.project)
+    d = dict(domain=a.domain, decision=a.decision, why=a.why, rejected=a.rejected,
+             entity=a.entity, reverses=a.reverses, kind=a.kind,
+             accepts=a.accepts, signal=a.signal, door=a.door)
+    locked_edit(ledger, lambda t: append(t, [d], "chat"))
+    print(f"1 new decision(s) -> {ledger}")
+
+
+def cmd_outcome(argv: list) -> None:
+    ap = argparse.ArgumentParser(prog="plan-decisions outcome")
+    ap.add_argument("id")
+    ap.add_argument("text")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--verdict", choices=["good", "bad", "mixed"])
+    ap.add_argument("--ledger", type=Path)
+    a = ap.parse_args(argv)
+    ledger = a.ledger or project_ledger(a.project)
+    if not ledger.exists():
+        sys.exit(f"no ledger at {ledger}")
+    value = f"{a.verdict} — {a.text}" if a.verdict else a.text
+    today = date.today().isoformat()
+
+    def fn(text: str) -> str:
+        m = re.search(rf"^### {re.escape(a.id)} · .*$", text, re.M)
+        if not m:
+            sys.exit(f"{a.id} not found in {ledger}")
+        start = m.end()
+        nxt = text.find("\n### ", start)
+        end = len(text) if nxt == -1 else nxt
+        body = text[start:end]
+        body = re.sub(r"^\*\*Outcome:\*\*.*$\n?", "", body, flags=re.M)
+        body = re.sub(r"^\*\*Outcome-date:\*\*.*$\n?", "", body, flags=re.M)
+        body = body.rstrip("\n") + f"\n**Outcome:** {value}\n**Outcome-date:** {today}\n"
+        return text[:start] + body + text[end:]
+
+    locked_edit(ledger, fn)
+    print(f"{a.id} outcome -> {value} ({today}) in {ledger}")
+
+
+def ask_model(prompt: str, flags: list) -> list:
+    # LEDGER_CAPTURE stops the SessionEnd hook from extracting this call's own session.
+    env = {**os.environ, "LEDGER_CAPTURE": "1"}
+    # Everything the model needs is in the prompt, so it starts bare: no rules, skills, hooks,
+    # connectors or tools. With the full setup loaded, each call cost about 49k tokens.
+    raw = subprocess.run(["claude", "-p", "--safe-mode", "--tools", "", *flags], input=prompt, capture_output=True,
+                         text=True, check=True, env=env).stdout
+    body = raw[raw.rfind("JSON:") + len("JSON:"):] if "JSON:" in raw else raw
+    if "{" not in body:
+        sys.exit(f"model reply has no JSON object:\n{raw[-3000:]}")
+    found = json.loads(body[body.index("{"):body.rindex("}") + 1])["decisions"]
+    if not found:
+        print(f"model reply with no entries:\n{raw[:2000]}", file=sys.stderr)
+    return found
+
+
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+MSG_CAP = 1500        # chars kept per message
+HEAD_CAP = 20_000     # chars kept from the session's start (the ask)
+TAIL_CAP = 130_000    # chars kept from its end (where choices settle)
+
+
+def condense(transcript: Path) -> tuple[str, int, str]:
+    """Return (USER/CLAUDE text, count of human messages, project name)."""
+    lines, humans, cwds = [], 0, Counter()
+    for raw in transcript.read_text().splitlines():
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if d.get("type") not in ("user", "assistant") or d.get("isMeta"):
+            continue
+        cwd = d.get("cwd") or ""
+        try:
+            cwds[Path(cwd).relative_to(PROJECTS).parts[0]] += 1
+        except (ValueError, IndexError):
+            pass
+        content = (d.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        text = REMINDER.sub("", text).strip()
+        if not text:
+            continue
+        who = "USER" if d["type"] == "user" else "CLAUDE"
+        humans += who == "USER"
+        lines.append(f"{who}: {text[:MSG_CAP]}")
+    body = "\n\n".join(lines)
+    if len(body) > HEAD_CAP + TAIL_CAP:
+        body = body[:HEAD_CAP] + "\n\n[... middle of session omitted ...]\n\n" + body[-TAIL_CAP:]
+    project = cwds.most_common(1)[0][0] if cwds else "_general"
+    return body, humans, project
+
+
+def cmd_session(argv: list) -> None:
+    ap = argparse.ArgumentParser(prog="plan-decisions session")
+    ap.add_argument("transcript", type=Path)
+    ap.add_argument("--ledger", type=Path)
+    ap.add_argument("--model", default="sonnet")
+    a = ap.parse_args(argv)
+    body, humans, project = condense(a.transcript)
+    if humans < 2:
+        print(f"skip: {humans} human message(s) in {a.transcript.name}")
+        return
+    ledger = a.ledger or project_ledger(project)
+    source = f"session {a.transcript.stem}"
+    found: list = []
+
+    def fn(text: str) -> str:
+        prompt = SESSION_PROMPT.format(ledger="\n".join(entries(text)) or "(empty)",
+                                       source=source, session=body,
+                                       risk_rules=RISK_RULES)
+        found.extend(ask_model(prompt, ["--model", a.model]))
+        return append(text, found, source)
+
+    locked_edit(ledger, fn)
+    print(f"{len(found)} new entr(ies) -> {ledger}")
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("add", "outcome", "session"):
+        return {"add": cmd_add, "outcome": cmd_outcome,
+                "session": cmd_session}[sys.argv[1]](sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("plan", type=Path)
     ap.add_argument("--ledger", type=Path)
@@ -75,29 +326,10 @@ def main() -> None:
         fcntl.flock(fh, fcntl.LOCK_EX)
         text = fh.read() or SKELETON.format(name=ledger.parent.name)
         prompt = PROMPT.format(ledger="\n".join(entries(text)) or "(empty)",
-                               source=source, plan=a.plan.read_text())
-        raw = subprocess.run(["claude", "-p", prompt], capture_output=True,
-                             text=True, check=True).stdout
-        found = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])["decisions"]
-
-        ids = [int(i[2:]) for i in re.findall(r"^### (D-\d{4})", text, re.M)]
-        nxt = max(ids, default=0) + 1
-        today = date.today().isoformat()
-        known = {m.group(1) for m in HEAD.finditer(text) if m.group(4) == "active"}
-        for d in found:
-            did = f"D-{nxt:04d}"
-            nxt += 1
-            text += (f"\n### {did} · {d['domain']} · {today} · active\n"
-                     f"**Decision:** {d['decision']}\n**Why:** {d['why']}\n"
-                     f"**Rejected:** {d['rejected'] or '—'}\n**Source:** {source}\n")
-            old = d.get("reverses")
-            if old in known:
-                text = re.sub(rf"^(### {old} · .+ · )active$",
-                              rf"\g<1>superseded by {did}", text, flags=re.M)
-                text = text.replace("## Unread reversals\n",
-                                    f"## Unread reversals\n- {did} reverses {old} ({today}, {source})\n", 1)
-                print(f"REVERSAL: {did} reverses {old}: {d['decision']}")
-            print(f"{did} [{d['domain']}] {d['decision']}")
+                               source=source, plan=a.plan.read_text(),
+                               risk_rules=RISK_RULES)
+        found = ask_model(prompt, [])
+        text = append(text, found, source)
         fh.seek(0)
         fh.truncate()
         fh.write(text)
