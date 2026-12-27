@@ -14,8 +14,9 @@ INPUT=$(cat)
 TRANSCRIPT=$(printf '%s' "$INPUT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("transcript_path") or "")' 2>/dev/null)
 [ -f "$TRANSCRIPT" ] || exit 0
 LOGDIR="${LEDGER_CAPTURE_LOGS:-$HOME/.claude/ledger-capture-logs}"
+LOGDIR="${LOGDIR/#\~/$HOME}"; BIN="${PLAN_NOTES_BIN:-$HOME/bin}"; BIN="${BIN/#\~/$HOME}"   # settings.json env does not expand ~
 mkdir -p "$LOGDIR"
 LOG="$LOGDIR/$(date +%Y-%m-%d)-$(basename "$TRANSCRIPT" .jsonl).log"
-nohup python3 "${PLAN_NOTES_BIN:-$HOME/bin}/plan-decisions" session "$TRANSCRIPT" >"$LOG" 2>&1 </dev/null &
+nohup python3 "$BIN/plan-decisions" session "$TRANSCRIPT" >"$LOG" 2>&1 </dev/null &
 disown
 exit 0
