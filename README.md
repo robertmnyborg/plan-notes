@@ -79,7 +79,15 @@ git clone https://github.com/robertmnyborg/plan-notes && cd plan-notes
    }
    ```
    On the first tool call after plan mode ends, the hook copies the newest plan from `~/.claude/plans/` into your plans directory, named from its title. It then starts `plan-gap`, `plan-decisions`, and the viewer in the background. The gap report lands in `<name>.gaps.md` and the ledger log in `<name>.ledger.md`.
-4. Try it: `cp examples/csv-export.md /tmp/ && plan-notes list /tmp/csv-export.md`.
+4. Optional, log decisions from every session. Copy the hook and register it under `SessionEnd`:
+   ```
+   cp hooks/ledger-capture.sh ~/.claude/hooks/
+   ```
+   ```json
+   { "hooks": { "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bash ~/.claude/hooks/ledger-capture.sh" }] }] } }
+   ```
+   Each session with two or more messages from you costs one `claude -p` call on Sonnet, in the background. The transcript text goes to Claude, as it did during the session. Why it exists: 102 plans saved over six weeks produced 0 ledger entries, because only plan-mode exits fed the ledger and most choices are made in chat.
+5. Try it: `cp examples/csv-export.md /tmp/ && plan-notes list /tmp/csv-export.md`.
 
 ## Configuration
 
@@ -88,7 +96,8 @@ git clone https://github.com/robertmnyborg/plan-notes && cd plan-notes
 | `PLAN_NOTES_PROJECTS` | `~/Projects` | `plan-decisions`, hook: root whose first-level folders are projects |
 | `PLAN_NOTES_PLANS_DIR` | `<projects>/<project>/plans`, else `<projects>/_general/plans` | hook: where plans are saved |
 | `PLAN_NOTES_LEDGER` | `<projects>/<project>/decision-ledger.md`, else `<projects>/_general/` | `plan-decisions` (also `--ledger PATH`) |
-| `PLAN_NOTES_BIN` | `~/bin` | hook: where it finds the three scripts |
+| `PLAN_NOTES_BIN` | `~/bin` | hooks: where they find the scripts |
+| `LEDGER_CAPTURE_LOGS` | `~/.claude/ledger-capture-logs` | ledger-capture hook: one log per session |
 | `CLAUDE_PLANS_DIR` | `~/.claude/plans` | hook: where Claude Code writes plan-mode plans |
 
 Set `PLAN_NOTES_PLANS_DIR=./plans` and `PLAN_NOTES_LEDGER=./decision-ledger.md` for a single-repo setup.
@@ -101,7 +110,10 @@ Set `PLAN_NOTES_PLANS_DIR=./plans` and `PLAN_NOTES_LEDGER=./decision-ledger.md` 
 | `plan-notes diff plan.md` | Git diff since the last read, then mark the current version read. |
 | `plan-notes view plan.md` | Local split-diff viewer with a Structure tab (reorder sections, edit `<!-- purpose: -->` and `<!-- group: -->` comments). Exits 10 minutes after the tab closes. |
 | `plan-gap plan.md` | Cold-read the plan with `claude -p` and list what a fresh session would still have to ask. Run it before `/clear`. |
-| `plan-decisions plan.md` | Extract decisions with `claude -p` and append them to the ledger. Extraction is a model estimate. IDs, status flips, and file writes are code. |
+| `plan-decisions plan.md` | Extract decisions with `claude -p` and append them to the ledger, each with the risk it accepts, the signal that would show it broke, and whether it can be undone. Extraction is a model estimate. IDs, status flips, and file writes are code. |
+| `plan-decisions add --project P --decision TEXT --why TEXT` | Record a decision made in chat. No model call. |
+| `plan-decisions outcome D-0002 --project P --verdict good "TEXT"` | Attach the measured result to an entry. |
+| `plan-decisions session transcript.jsonl` | Read a finished session and log the decisions you made, plus the assumptions Claude made without asking. |
 
 ## Measured
 
